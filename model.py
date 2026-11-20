@@ -363,10 +363,15 @@ def forecast_case(case):
         total = sum(ws)
         mean_u = sum(w * u for w, u in zip(ws, us)) / total if total else 0.0
         sxx = sum(w * (u - mean_u) ** 2 for w, u in zip(ws, us))
-        variance = (residual * residual / sxx) if sxx > 0 else 1.0
+        # A rate is a share of a population, so a trophy few players hold has a
+        # rate that wanders on its own: the page prints it to two decimals and
+        # the tracked set is a sample of the players who own the game.
+        holders = last.players * (last.rates[index] or 0.0) / 100.0
+        noise = min(1.5, 1.0 / math.sqrt(max(holders, 1.0)))
+        variance = ((residual * residual + noise * noise) / sxx) if sxx > 0 else 1.0
         own_slope.append(slope)
         own_variance.append(max(variance, 1e-6))
-        own_spread.append(residual)
+        own_spread.append(math.sqrt(residual * residual + noise * noise))
 
     # The common slope's own uncertainty: how far the trophies' slopes sit from
     # each other says how little any one of them can be trusted.
