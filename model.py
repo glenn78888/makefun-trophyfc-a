@@ -60,15 +60,16 @@ LOGIT_CEIL = -LOGIT_FLOOR
 # trophy has been earned by nobody, or by one player out of thousands.
 CENSORED = 0.011
 
-# The window of reads the model fits, in hours before the case's last read. A
-# launch is loud in its first hours and quiet later, so the model looks at the
-# part of the recording that looks like the game it is about to forecast. When
-# the page refreshes too rarely for that window to hold enough states, the
-# model widens it rather than fit a line through two points.
-WINDOW_HOURS = 24.0
-WIDER_HOURS = 48.0
-# The smallest number of distinct page states the model needs to fit a line.
-MIN_STATES = 3
+# The window of reads the model fits: the states of the recording, weighted by
+# how recent they are. The half life is how long a state keeps half its say.
+HALF_LIFE = 12.0
+
+# How much the tracked population has to multiply by, in one refresh, for the
+# states before it to be about a different population: Exophase rebuilds a
+# game's tracked set when the game arrives.
+REBUILD = 2.5
+# How long after the release that rebuild happens, in hours.
+REBUILD_WINDOW = 12.0
 
 # How much of a fitted slope the model keeps when it extrapolates. A launch week
 # slows down as the population ages, and the record of the last day says less
@@ -173,22 +174,31 @@ def weighted_median(values, weights):
     return pairs[-1][0]
 
 
-def fit_line(xs, ys):
-    """A least squares line through (xs, ys): (intercept, slope, residual spread)."""
+def fit_line(xs, ys, weights=None):
+    """A least squares line through (xs, ys): (intercept, slope, residual spread).
+
+    The weights are the recency of each observation: a launch week is not the
+    same game all week, and the recent states are the ones that look like the
+    game the forecast is about.
+    """
     n = len(xs)
     if n < 2:
         return 0.0, 0.0, 0.0
-    mean_x = sum(xs) / n
-    mean_y = sum(ys) / n
-    sxx = sum((x - mean_x) ** 2 for x in xs)
+    w = list(weights) if weights is not None else [1.0] * n
+    total = sum(w)
+    if total <= 0:
+        return 0.0, 0.0, 0.0
+    mean_x = sum(wi * x for wi, x in zip(w, xs)) / total
+    mean_y = sum(wi * y for wi, y in zip(w, ys)) / total
+    sxx = sum(wi * (x - mean_x) ** 2 for wi, x in zip(w, xs))
     if sxx <= 0:
         return mean_y, 0.0, 0.0
-    sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    sxy = sum(wi * (x - mean_x) * (y - mean_y) for wi, x, y in zip(w, xs, ys))
     slope = sxy / sxx
     intercept = mean_y - slope * mean_x
     if n > 2:
-        residual = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys))
-        spread = math.sqrt(residual / (n - 2))
+        residual = sum(wi * (y - (intercept + slope * x)) ** 2 for wi, x, y in zip(w, xs, ys))
+        spread = math.sqrt(residual / max(total - 2.0, 1e-9))
     else:
         spread = 0.0
     return intercept, slope, spread
@@ -228,6 +238,28 @@ def collect_states(history):
         if states and states[-1].key == key:
             continue
         states.append(State(parse_moment(read["at"]), read["players_tracked"], rates, key))
+    return states
+
+
+def after_rebuild(states):
+    """The states that describe the population the game has now.
+
+    Exophase rebuilds a game's tracked set when the game arrives, and the page
+    it showed before that rebuild described a handful of players rather than the
+    population: the tracked set multiplies by several at the rebuild, and every
+    rate falls as the players who arrive bring none of the trophies with them.
+    The states before such a rebuild are about a different population, so the
+    model leaves them out.
+    """
+    for index in range(1, len(states)):
+        before = states[index - 1].players
+        after = states[index].players
+        if states[index].moment > REBUILD_WINDOW:
+            break
+        if before > 0 and after / before >= REBUILD:
+            if len(states) - index >= 2:
+                return states[index:]
+            return states
     return states
 
 
@@ -277,24 +309,20 @@ def forecast_case(case):
         raise ValueError("the case has no reads")
 
     states = collect_states(history)
+    states = after_rebuild(states)
     last = states[-1]
     age = last.moment
 
-    # The window: the states of the recent recording, and how much log time
-    # they cover. The launch night itself is never in the window when there is
-    # anything else to fit, because the page it showed was a different page.
-    window = []
-    for hours in (WINDOW_HOURS, WIDER_HOURS):
-        candidate = [s for s in states if s.moment >= age - hours]
-        if len(candidate) >= MIN_STATES:
-            window = candidate
-            break
-        if not window:
-            window = candidate
-    if len(window) < MIN_STATES and len(states) > MIN_STATES:
-        window = states[-MIN_STATES:]
-    if len(window) < 2:
-        window = list(states)
+    # The window: the states of the recording, weighted by how recent they are.
+    # A launch is not the same game all week: the population's movement slows
+    # as the players who were going to finish a trophy have finished it, so the
+    # states that look like the game the forecast is about are the recent ones.
+    # The launch night itself is never among them, because the page it showed
+    # was about a different population.
+    weights = [0.5 ** ((age - s.moment) / HALF_LIFE) for s in states]
+    keep = [i for i, w in enumerate(weights) if w >= 0.1] or list(range(len(states)))
+    window = [states[i] for i in keep]
+    window_weights = [weights[i] for i in keep]
 
     xs = [math.log(1.0 + max(s.moment, 0.0)) for s in window]
     x_last = math.log(1.0 + max(age, 0.0))
@@ -307,7 +335,7 @@ def forecast_case(case):
     # The population's movement, and the rate of it over the window.
     path = common_path(window, trophies)
     if span > 0:
-        _, common_slope, common_residual = fit_line(xs, path)
+        _, common_slope, common_residual = fit_line(xs, path, window_weights)
     else:
         common_slope, common_residual = 0.0, 0.0
 
@@ -318,20 +346,23 @@ def forecast_case(case):
     for index in range(n):
         us = []
         ys = []
-        for state, x in zip(window, xs):
+        ws = []
+        for state, x, w in zip(window, xs, window_weights):
             rate = state.rates[index]
             if rate is None:
                 continue
             us.append(x)
             ys.append(logit(rate))
+            ws.append(w)
         if len(us) < 2:
             own_slope.append(common_slope)
             own_variance.append(1.0)
             own_spread.append(0.0)
             continue
-        _, slope, residual = fit_line(us, ys)
-        mean_u = sum(us) / len(us)
-        sxx = sum((u - mean_u) ** 2 for u in us)
+        _, slope, residual = fit_line(us, ys, ws)
+        total = sum(ws)
+        mean_u = sum(w * u for w, u in zip(ws, us)) / total if total else 0.0
+        sxx = sum(w * (u - mean_u) ** 2 for w, u in zip(ws, us))
         variance = (residual * residual / sxx) if sxx > 0 else 1.0
         own_slope.append(slope)
         own_variance.append(max(variance, 1e-6))

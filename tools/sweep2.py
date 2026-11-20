@@ -27,7 +27,7 @@ SCENARIOS = [
     ("surge", dict(gamma=0.8, spread=0.9, shape="surge")),
 ]
 
-REFRESHES = (4.0, 8.0)
+REFRESHES = (4.0, 8.0, 16.0, 24.0)
 
 
 def build():
@@ -68,6 +68,7 @@ def main():
             print(f"  {attribute} = {value:6.2f}: mean {mean:.3f} worst {worst:.3f}")
         setattr(model, attribute, restore)
 
+    sweep("HALF_LIFE", "HALF_LIFE", (4.0, 8.0, 12.0, 18.0, 24.0, 36.0), 12.0)
     sweep("DAMPING", "DAMPING", (0.5, 0.65, 0.85, 1.0, 1.2), 0.85)
     sweep("TREND_DOUBT", "TREND_DOUBT", (0.25, 0.5, 0.75, 1.0), 0.5)
     sweep("DEPTH", "DEPTH", (0.0, 0.35, 0.7, 1.2), 0.35)
