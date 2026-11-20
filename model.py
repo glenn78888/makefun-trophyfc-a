@@ -413,6 +413,8 @@ def forecast_case(case):
             slope = common_slope
             spread_extra = 0.0
         else:
+            # The forecast starts from the last thing the page said about this
+            # trophy's rate, and carries the movement from there.
             level = logit(rate)
             # The trophy's own slope, shrunk towards the population's when its
             # own history is too short or too noisy to carry it alone.
@@ -432,16 +434,20 @@ def forecast_case(case):
 
         # The quantiles of a normal move, and, for a trophy at the floor, the
         # chance that it stays there: the contest clamps the rate, so a trophy
-        # that does not move is a trophy whose answer is the floor.
+        # that does not move is a trophy whose answer is the floor. The mass at
+        # the floor is measured with the downside spread, because that is the
+        # tail that reaches the floor.
         quantiles = []
+        below = 0.0
+        if censored:
+            below = normal_cdf((LOGIT_FLOOR - middle) / down) if down > 0 else 1.0
         for level_p in levels:
             z = normal_quantile(level_p)
             if censored:
-                spread = up if z >= 0 else down
-                below = normal_cdf((LOGIT_FLOOR - middle) / spread) if spread > 0 else 1.0
                 if level_p <= below:
                     value = LOGIT_FLOOR
                 else:
+                    spread = up if z >= 0 else down
                     shifted = (normal_quantile((level_p - below) / max(1e-9, 1.0 - below))
                                * spread + middle)
                     value = max(LOGIT_FLOOR, shifted)
